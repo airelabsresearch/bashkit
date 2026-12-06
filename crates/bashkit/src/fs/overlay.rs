@@ -517,6 +517,54 @@ impl OverlayFs {
         self.check_write_limits_u64(content_size as u64)
     }
 
+    /// Size of the file visible at `path` (upper first, then a lower file that is
+    /// not whited out), or `None` when no file is visible there.
+    async fn visible_file_size(&self, path: &Path) -> Option<u64> {
+        if let Ok(meta) = self.upper.stat(path).await {
+            return (meta.file_type == FileType::File).then_some(meta.size);
+        }
+        if self.is_whiteout(path) {
+            return None;
+        }
+        match self.lower.stat(path).await {
+            Ok(meta) if meta.file_type == FileType::File => Some(meta.size),
+            _ => None,
+        }
+    }
+
+    /// Like [`check_write_limits_u64`](Self::check_write_limits_u64) for a write that
+    /// replaces `replaced` bytes of a visible file: those bytes leave the total and the
+    /// file count does not grow.
+    fn check_replace_limits(&self, content_size: u64, replaced: Option<u64>) -> Result<()> {
+        if content_size > self.limits.max_file_size {
+            return Err(IoError::other(format!(
+                "file too large: {} bytes exceeds {} byte limit",
+                content_size, self.limits.max_file_size
+            ))
+            .into());
+        }
+        let usage = self.compute_usage();
+        let new_total = usage
+            .total_bytes
+            .saturating_sub(replaced.unwrap_or(0))
+            .saturating_add(content_size);
+        if new_total > self.limits.max_total_bytes {
+            return Err(IoError::other(format!(
+                "filesystem full: {} bytes would exceed {} byte limit",
+                new_total, self.limits.max_total_bytes
+            ))
+            .into());
+        }
+        if replaced.is_none() && usage.file_count >= self.limits.max_file_count {
+            return Err(IoError::other(format!(
+                "too many files: {} files at {} file limit",
+                usage.file_count, self.limits.max_file_count
+            ))
+            .into());
+        }
+        Ok(())
+    }
+
     /// Check limits for stat-sized lower-layer files before reading content.
     fn check_write_limits_u64(&self, content_size: u64) -> Result<()> {
         // Check file size limit
@@ -665,8 +713,10 @@ impl FileSystem for OverlayFs {
 
         let path = Self::normalize_path(path);
 
-        // Check limits before writing
-        self.check_write_limits(content.len())?;
+        // Check limits before writing. Replacing a visible file frees its bytes
+        // and its slot, as `InMemoryFs` does, so only the growth is charged.
+        let replaced = self.visible_file_size(&path).await;
+        self.check_replace_limits(content.len() as u64, replaced)?;
 
         // Track whether lower file becomes newly hidden by this write.
         // If the path is not already in upper AND not already whited out,
@@ -1453,6 +1503,41 @@ mod tests {
         // Lower should still have original
         let lower_content = lower.read_file(Path::new("/tmp/test.txt")).await.unwrap();
         assert_eq!(lower_content, b"original");
+    }
+
+    #[tokio::test]
+    async fn test_overwrite_is_charged_only_for_growth() {
+        // Regression: the check added the new size to the total without subtracting the file
+        // it replaces, so rewriting a file near the quota failed although the total shrank.
+        let lower = Arc::new(InMemoryFs::new());
+        lower
+            .write_file(Path::new("/tmp/a"), &[1u8; 60])
+            .await
+            .unwrap();
+        // Files and bytes already present, so the limits below sit exactly at the current use.
+        let probe = OverlayFs::new(lower.clone());
+        let files = probe.usage().file_count;
+        let limits = FsLimits::new().max_total_bytes(100).max_file_count(files);
+        let overlay = OverlayFs::with_limits(lower, limits);
+
+        // A lower file replaced in the upper layer: 80 bytes in total, same file count.
+        overlay
+            .write_file(Path::new("/tmp/a"), &[2u8; 80])
+            .await
+            .unwrap();
+        // An upper file replaced again.
+        overlay
+            .write_file(Path::new("/tmp/a"), &[3u8; 90])
+            .await
+            .unwrap();
+        // Growth past the quota and a new file past the count are still refused.
+        assert!(
+            overlay
+                .write_file(Path::new("/tmp/a"), &[4u8; 101])
+                .await
+                .is_err()
+        );
+        assert!(overlay.write_file(Path::new("/tmp/b"), b"x").await.is_err());
     }
 
     #[tokio::test]
