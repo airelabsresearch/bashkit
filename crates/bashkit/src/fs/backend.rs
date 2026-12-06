@@ -126,6 +126,11 @@ use crate::error::Result;
 /// All implementations must be `Send + Sync` for concurrent access.
 #[async_trait]
 pub trait FsBackend: Send + Sync {
+    /// Optional streaming read. `None` makes callers fall back to [`read`](Self::read).
+    async fn read_chunks(&self, _path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        Ok(None)
+    }
+
     /// Read raw bytes from a path.
     ///
     /// Returns the file contents as bytes.

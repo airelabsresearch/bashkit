@@ -638,6 +638,12 @@ impl super::SearchCapable for MountableFs {
 
 #[async_trait]
 impl FileSystem for MountableFs {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        self.validate_path(path)?;
+        let (fs, resolved) = self.resolve(path);
+        fs.read_chunks(&resolved).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

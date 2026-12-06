@@ -658,6 +658,20 @@ impl OverlayFs {
 
 #[async_trait]
 impl FileSystem for OverlayFs {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        self.limits
+            .validate_path(path)
+            .map_err(|e| IoError::new(ErrorKind::InvalidInput, e.to_string()))?;
+        let path = Self::normalize_path(path);
+        if self.is_whiteout(&path) {
+            return Err(IoError::new(ErrorKind::NotFound, "file not found").into());
+        }
+        if self.upper.exists(&path).await.unwrap_or(false) {
+            return self.upper.read_chunks(&path).await;
+        }
+        self.lower.read_chunks(&path).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

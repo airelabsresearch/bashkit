@@ -407,8 +407,34 @@ impl crate::FileSystemExt for ExecutionFileSystem {
     }
 }
 
+struct ExecutionSequentialRead {
+    inner: Box<dyn crate::SequentialRead>,
+    scope: Arc<ExecutionScope>,
+}
+#[async_trait::async_trait]
+impl crate::SequentialRead for ExecutionSequentialRead {
+    async fn next_chunk(&mut self) -> crate::Result<Vec<u8>> {
+        self.scope
+            .run(self.inner.next_chunk())
+            .await
+            .map_err(|_| ExecutionFileSystem::revoked())?
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::FileSystem for ExecutionFileSystem {
+    async fn read_chunks(
+        &self,
+        path: &std::path::Path,
+    ) -> crate::Result<Option<Box<dyn crate::SequentialRead>>> {
+        Ok(self.run(self.inner.read_chunks(path)).await??.map(|inner| {
+            Box::new(ExecutionSequentialRead {
+                inner,
+                scope: self.scope.clone(),
+            }) as Box<dyn crate::SequentialRead>
+        }))
+    }
+
     async fn read_file(&self, path: &std::path::Path) -> crate::Result<Vec<u8>> {
         self.run(self.inner.read_file(path)).await?
     }

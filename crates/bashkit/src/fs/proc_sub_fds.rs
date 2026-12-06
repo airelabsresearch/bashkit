@@ -239,6 +239,13 @@ impl FileSystemExt for ProcSubFs {
 
 #[async_trait]
 impl FileSystem for ProcSubFs {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        match self.slot(path) {
+            Slot::Vfs => self.inner.read_chunks(path).await,
+            _ => Ok(None),
+        }
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

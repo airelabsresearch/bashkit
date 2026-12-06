@@ -463,6 +463,13 @@ impl RootFs {
 
 #[async_trait]
 impl FileSystem for RootFs {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        match self.served_by_sys(path).await {
+            Some(_) => Ok(None),
+            None => self.inner.read_chunks(path).await,
+        }
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

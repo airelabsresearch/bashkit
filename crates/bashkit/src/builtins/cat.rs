@@ -171,13 +171,54 @@ async fn stream_plain(
             } else {
                 vfs_join(ctx.cwd, file).to_string_lossy().into_owned()
             };
-            match ctx.fs.read_file(Path::new(&path)).await {
-                Ok(bytes) => send(ctx, stream, &bytes).await?,
-                Err(e) => {
-                    let reason = crate::error::io_error_reason(&e);
+            let reader = match ctx.fs.read_chunks(Path::new(&path)).await {
+                Ok(reader) => reader,
+                Err(crate::Error::Io(e))
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::IsADirectory
+                            | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    let error = crate::Error::Io(e);
+                    let reason = crate::error::io_error_reason(&error);
                     stderr.push_str(&format!("cat: {file}: {reason}\n"));
                     code = 1;
-                    true
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(mut reader) = reader {
+                let mut sent = true;
+                loop {
+                    let _lease = ctx.lease_budget_bytes(64 * 1024)?;
+                    let chunk = reader.next_chunk().await?;
+                    if chunk.len() > 64 * 1024 {
+                        return Err(
+                            std::io::Error::other("streaming reader exceeded chunk bound").into(),
+                        );
+                    }
+                    ctx.consume_budget_input(chunk.len())?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if !send(ctx, stream, &chunk).await? {
+                        sent = false;
+                        break;
+                    }
+                }
+                sent
+            } else {
+                match ctx.fs.read_file(Path::new(&path)).await {
+                    Ok(bytes) => send(ctx, stream, &bytes).await?,
+                    Err(e) => {
+                        let reason = crate::error::io_error_reason(&e);
+                        stderr.push_str(&format!("cat: {file}: {reason}\n"));
+                        code = 1;
+                        true
+                    }
                 }
             }
         };

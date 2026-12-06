@@ -206,6 +206,12 @@ pub trait FileSystemExt: Send + Sync {
     }
 }
 
+/// Sequential immutable file reader. Empty bytes mean EOF; each read is at most 64 KiB.
+#[async_trait]
+pub trait SequentialRead: Send + Sync {
+    async fn next_chunk(&mut self) -> Result<Vec<u8>>;
+}
+
 /// Async virtual filesystem trait.
 ///
 /// This trait defines the core interface for all filesystem implementations in
@@ -266,6 +272,11 @@ pub trait FileSystemExt: Send + Sync {
 /// - [`NamespaceFs`](crate::NamespaceFs) - Static tree of rebased mounts
 #[async_trait]
 pub trait FileSystem: FileSystemExt {
+    /// Optional streaming read capability. None preserves the owned-file fallback.
+    async fn read_chunks(&self, _path: &Path) -> Result<Option<Box<dyn SequentialRead>>> {
+        Ok(None)
+    }
+
     /// Read a file's contents as bytes.
     ///
     /// # Errors
