@@ -445,6 +445,33 @@ impl InMemoryFs {
     /// # }
     /// ```
     pub fn with_limits(limits: FsLimits) -> Self {
+        Self::build(limits, true)
+    }
+
+    /// Create an in-memory filesystem holding only the root directory.
+    ///
+    /// Unlike [`InMemoryFs::new`], this creates no `/tmp`, `/home`, `/dev` or
+    /// device files. Use it where the contents must be exactly what the caller
+    /// adds, for example an [`OverlayFs`](crate::OverlayFs) upper layer that
+    /// must not shadow the lower layer's own `/tmp`.
+    ///
+    /// ```rust
+    /// use bashkit::{FileSystem, FsLimits, InMemoryFs};
+    /// use std::path::Path;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> bashkit::Result<()> {
+    /// let fs = InMemoryFs::bare_with_limits(FsLimits::default());
+    /// assert!(fs.exists(Path::new("/")).await?);
+    /// assert!(!fs.exists(Path::new("/tmp")).await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn bare_with_limits(limits: FsLimits) -> Self {
+        Self::build(limits, false)
+    }
+
+    fn build(limits: FsLimits, defaults: bool) -> Self {
         let mut entries = HashMap::new();
 
         // Create root directory
@@ -462,6 +489,13 @@ impl InMemoryFs {
                 },
             },
         );
+
+        if !defaults {
+            return Self {
+                entries: RwLock::new(entries),
+                limits,
+            };
+        }
 
         // Create common directories
         for dir in &["/tmp", "/home", "/home/user", "/dev"] {

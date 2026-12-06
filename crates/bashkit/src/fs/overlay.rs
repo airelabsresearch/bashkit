@@ -281,6 +281,36 @@ impl OverlayFs {
         }
     }
 
+    /// Create an overlay whose upper layer starts empty (only `/`).
+    ///
+    /// [`OverlayFs::with_limits`] pre-populates the upper layer with `/tmp`,
+    /// `/home/user` and `/dev/*`, which then shadow the lower layer's own
+    /// entries at those paths. Use this constructor when the lower layer is
+    /// the whole filesystem and the upper layer must hold only what was
+    /// written through the overlay.
+    ///
+    /// ```rust
+    /// use bashkit::{FileSystem, FsLimits, InMemoryFs, OverlayFs};
+    /// use std::path::Path;
+    /// use std::sync::Arc;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> bashkit::Result<()> {
+    /// let base = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+    /// base.mkdir(Path::new("/data"), false).await?;
+    /// let overlay = OverlayFs::with_empty_upper(base, FsLimits::default());
+    /// assert!(overlay.exists(Path::new("/data")).await?);
+    /// assert!(!overlay.exists(Path::new("/tmp")).await?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_empty_upper(lower: Arc<dyn FileSystem>, limits: FsLimits) -> Self {
+        Self {
+            upper: InMemoryFs::bare_with_limits(limits.clone()),
+            ..Self::with_limits(lower, limits)
+        }
+    }
+
     /// Access the upper (writable) filesystem layer.
     ///
     /// This provides direct access to the [`InMemoryFs`] that stores all writes.
@@ -1453,6 +1483,29 @@ mod tests {
         // Lower should still have original
         let lower_content = lower.read_file(Path::new("/tmp/test.txt")).await.unwrap();
         assert_eq!(lower_content, b"original");
+    }
+
+    #[tokio::test]
+    async fn test_empty_upper_does_not_shadow_lower_defaults() {
+        // Regression: the default upper layer holds /tmp (0o1777) and /dev/*,
+        // so the overlay reports those instead of the lower layer's entries.
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/tmp"), false).await.unwrap();
+        lower.chmod(Path::new("/tmp"), 0o700).await.unwrap();
+
+        let shadowed = OverlayFs::new(lower.clone());
+        assert_eq!(shadowed.stat(Path::new("/tmp")).await.unwrap().mode, 0o1777);
+
+        let overlay = OverlayFs::with_empty_upper(lower, FsLimits::default());
+        assert_eq!(overlay.stat(Path::new("/tmp")).await.unwrap().mode, 0o700);
+        assert!(
+            !overlay
+                .upper()
+                .exists(Path::new("/dev/null"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(overlay.upper().usage().file_count, 0);
     }
 
     #[tokio::test]
