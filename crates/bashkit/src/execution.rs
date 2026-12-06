@@ -23,6 +23,7 @@ pub(crate) struct ExecutionOutput {
     pub stdout: Arc<Pipe>,
     pub stderr: Arc<Pipe>,
     capture: Option<usize>,
+    delivery: Option<usize>,
     admitted: Mutex<Option<OutputAdmission>>,
 }
 
@@ -38,11 +39,12 @@ struct OutputAdmission {
 }
 
 impl ExecutionOutput {
-    fn new(capture: Option<usize>) -> Arc<Self> {
+    fn new(capture: Option<usize>, delivery: Option<usize>) -> Arc<Self> {
         Arc::new(Self {
             stdout: Pipe::new(),
             stderr: Pipe::new(),
             capture,
+            delivery,
             admitted: Mutex::new(None),
         })
     }
@@ -57,8 +59,8 @@ impl ExecutionOutput {
             .ok_or_else(|| crate::Error::Execution("capture size overflow".into()))?;
         let lease = budget.lease_bytes(bytes)?;
         *self.admitted.lock().unwrap_or_else(|e| e.into_inner()) = Some(OutputAdmission {
-            stdout_output_limit: limits.max_stdout_bytes,
-            stderr_output_limit: limits.max_stderr_bytes,
+            stdout_output_limit: self.delivery.unwrap_or(limits.max_stdout_bytes),
+            stderr_output_limit: self.delivery.unwrap_or(limits.max_stderr_bytes),
             stdout_limit: out,
             stderr_limit: err,
             budget: budget.clone(),
@@ -113,6 +115,7 @@ pub struct Execution<'a> {
     bash: &'a mut Bash,
     script: &'a str,
     capture: Option<usize>,
+    delivery: Option<usize>,
     stdout: Option<Sink<'a>>,
     stderr: Option<Sink<'a>>,
     options: ExecOptions,
@@ -158,6 +161,7 @@ impl<'a> Execution<'a> {
             bash,
             script,
             capture: None,
+            delivery: None,
             stdout: None,
             stderr: None,
             options: ExecOptions::new(),
@@ -168,6 +172,14 @@ impl<'a> Execution<'a> {
     /// Capture at most this many bytes per stream, within sandbox output limits.
     pub fn capture(mut self, max_bytes: usize) -> Self {
         self.capture = Some(max_bytes);
+        self
+    }
+    /// Deliver at most this many bytes per stream to the stdout/stderr sinks, instead of
+    /// `ExecutionLimits::max_stdout_bytes`/`max_stderr_bytes`. A host that spools
+    /// output to its own storage can keep more than the interpreter may buffer in memory. The
+    /// buffer caps still bound command substitution, pipeline stages and `capture`.
+    pub fn delivery_limit(mut self, max_bytes: usize) -> Self {
+        self.delivery = Some(max_bytes);
         self
     }
     /// Deliver stdout through an async byte writer; awaiting writes backpressures.
@@ -277,7 +289,7 @@ impl<'a> Execution<'a> {
             }
             None => None,
         };
-        let output = ExecutionOutput::new(self.capture);
+        let output = ExecutionOutput::new(self.capture, self.delivery);
         let mut options = self.options;
         // The observer acts as the routing-scope marker already honored by
         // substitutions, redirects and upstream pipeline stages.
