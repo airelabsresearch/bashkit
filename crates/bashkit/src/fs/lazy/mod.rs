@@ -39,7 +39,7 @@ use async_trait::async_trait;
 
 use super::backend::FsBackend;
 use super::limits::{FsLimits, FsUsage};
-use super::traits::{DirEntry, FileType, Metadata, fs_errors};
+use super::traits::{DirEntry, FileType, Metadata, SequentialRead, fs_errors};
 use super::{ReadCharge, charge_dir_entry, charge_read, normalize_path, vfs_join};
 use crate::error::{Error, Result};
 use crate::time_compat::SystemTime;
@@ -166,6 +166,17 @@ pub trait LazyProvider: Send + Sync {
     /// [`LazyFileContent::TooLarge`] to refuse before loading it.
     async fn read_file(&self, path: &Path, max_bytes: u64) -> Result<Option<LazyFileContent>>;
 
+    /// Open the file at `path` for a sequential read, or `None` to have
+    /// [`read_file`](Self::read_file) serve it.
+    ///
+    /// A provider that can stream (a range read of an object store) returns a
+    /// reader here, so `cat` and `grep` never hold the whole file. Only called
+    /// for a file the listing declared, whose declared size is within
+    /// `max_file_size`. Each read is at most 64 KiB; empty means end of file.
+    async fn read_chunks(&self, _path: &Path) -> Result<Option<Box<dyn SequentialRead>>> {
+        Ok(None)
+    }
+
     /// Decide whether a provider call may be made now.
     ///
     /// Runs before every cache miss and before waiting on another caller's
@@ -185,6 +196,10 @@ impl<P: LazyProvider + ?Sized> LazyProvider for Arc<P> {
 
     async fn read_file(&self, path: &Path, max_bytes: u64) -> Result<Option<LazyFileContent>> {
         (**self).read_file(path, max_bytes).await
+    }
+
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn SequentialRead>>> {
+        (**self).read_chunks(path).await
     }
 
     fn check_fetch(&self) -> Result<()> {
@@ -280,6 +295,25 @@ impl Cache {
                 self.file_bytes -= evicted.len() as u64;
             }
         }
+    }
+}
+
+/// A provider's reader, cut off at `max_file_size` whatever the listing said.
+struct BoundedRead {
+    inner: Box<dyn SequentialRead>,
+    left: u64,
+}
+
+#[async_trait]
+impl SequentialRead for BoundedRead {
+    async fn next_chunk(&mut self) -> Result<Vec<u8>> {
+        let chunk = self.inner.next_chunk().await?;
+        let len = chunk.len() as u64;
+        if len > self.left {
+            return Err(too_large());
+        }
+        self.left -= len;
+        Ok(chunk)
     }
 }
 
@@ -755,6 +789,29 @@ impl<P: LazyProvider> LazyFs<P> {
 
 #[async_trait]
 impl<P: LazyProvider + 'static> FsBackend for LazyFs<P> {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn SequentialRead>>> {
+        let path = normalize_path(path);
+        let meta = self.stat_inner(&path).await?;
+        if meta.file_type.is_dir() {
+            return Err(fs_errors::is_a_directory());
+        }
+        if meta.size > self.limits.max_file_size {
+            return Err(too_large());
+        }
+        // Cached content is served whole, like any cached read.
+        if self.cache().files.contains_key(&path) {
+            return Ok(None);
+        }
+        self.provider.check_fetch()?;
+        let reader = self.provider.read_chunks(&path).await?;
+        Ok(reader.map(|inner| {
+            Box::new(BoundedRead {
+                inner,
+                left: self.limits.max_file_size,
+            }) as Box<dyn SequentialRead>
+        }))
+    }
+
     async fn read(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_bounded(path, None).await
     }

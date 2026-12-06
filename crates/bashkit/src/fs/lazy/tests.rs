@@ -22,6 +22,26 @@ struct Tree {
     /// When set, calls wait until notified (after recording themselves).
     gate: Option<Arc<tokio::sync::Notify>>,
     refuse: AtomicBool,
+    /// Serve files through `read_chunks` as well, `.0` bytes per chunk (0 = off).
+    chunk: AtomicUsize,
+    /// Extra bytes every chunked read yields past the file's end.
+    overrun: AtomicUsize,
+}
+
+struct Chunked {
+    data: Vec<u8>,
+    at: usize,
+    size: usize,
+}
+
+#[async_trait]
+impl SequentialRead for Chunked {
+    async fn next_chunk(&mut self) -> Result<Vec<u8>> {
+        let end = (self.at + self.size).min(self.data.len());
+        let chunk = self.data[self.at..end].to_vec();
+        self.at = end;
+        Ok(chunk)
+    }
 }
 
 impl Tree {
@@ -120,6 +140,24 @@ impl LazyProvider for Tree {
         let path = path.to_str().unwrap().to_owned();
         self.enter(format!("readFile {path} {max_bytes}")).await?;
         Ok(self.files.get(&path).cloned().flatten())
+    }
+
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn SequentialRead>>> {
+        let size = self.chunk.load(Ordering::SeqCst);
+        let path = path.to_str().unwrap().to_owned();
+        let Some(Some(LazyFileContent::Bytes(bytes))) = self.files.get(&path) else {
+            return Ok(None);
+        };
+        if size == 0 {
+            return Ok(None);
+        }
+        self.enter(format!("readChunks {path}")).await?;
+        let mut data = bytes.clone();
+        data.extend(std::iter::repeat_n(
+            b'!',
+            self.overrun.load(Ordering::SeqCst),
+        ));
+        Ok(Some(Box::new(Chunked { data, at: 0, size })))
     }
 
     fn check_fetch(&self) -> Result<()> {
@@ -566,4 +604,84 @@ async fn without_content_cache_refetches_but_keeps_listings_and_sizes() {
     assert_eq!(tree.count(&reads), 2);
     assert_eq!(tree.count("readDir /src"), 1);
     assert!(fs.cache().files.is_empty());
+}
+
+async fn drain(mut reader: Box<dyn SequentialRead>) -> Result<Vec<u8>> {
+    let mut all = Vec::new();
+    loop {
+        let chunk = reader.next_chunk().await?;
+        if chunk.is_empty() {
+            return Ok(all);
+        }
+        all.extend(chunk);
+    }
+}
+
+#[tokio::test]
+async fn a_streaming_provider_serves_chunks_without_a_whole_file_fetch() {
+    let tree = Tree::new();
+    tree.chunk.store(2, Ordering::SeqCst);
+    let (fs, tree) = lazy(tree);
+    let reader = fs
+        .read_chunks(Path::new("/src/lib/../a.txt"))
+        .await
+        .unwrap()
+        .expect("provider streams");
+    assert_eq!(drain(reader).await.unwrap(), b"a\n");
+    assert_eq!(tree.count("readChunks /src/a.txt"), 1);
+    assert_eq!(tree.count(&format!("readFile /src/a.txt {LIMIT}")), 0);
+}
+
+#[tokio::test]
+async fn without_a_streaming_provider_read_chunks_is_none() {
+    let (fs, _) = lazy(Tree::new());
+    assert!(
+        fs.read_chunks(Path::new("/README"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn read_chunks_refuses_directories_and_missing_files() {
+    let tree = Tree::new();
+    tree.chunk.store(2, Ordering::SeqCst);
+    let (fs, _) = lazy(tree);
+    assert_eq!(
+        message(fs.read_chunks(Path::new("/src")).await),
+        "io error: is a directory"
+    );
+    assert_eq!(
+        kind(fs.read_chunks(Path::new("/nope")).await),
+        ErrorKind::NotFound
+    );
+}
+
+#[tokio::test]
+async fn a_reader_that_runs_past_the_file_size_limit_fails() {
+    let tree = Tree::new();
+    tree.chunk.store(2, Ordering::SeqCst);
+    tree.overrun.store(8, Ordering::SeqCst);
+    let (fs, _) = lazy(tree);
+    let limits = FsLimits::default().max_file_size(3);
+    let fs = LazyFs::with_limits(fs.provider().clone(), limits);
+    let reader = fs
+        .read_chunks(Path::new("/src/a.txt"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kind(drain(reader).await), ErrorKind::FileTooLarge);
+}
+
+#[tokio::test]
+async fn a_refused_fetch_blocks_a_streaming_read() {
+    let tree = Tree::new();
+    tree.chunk.store(2, Ordering::SeqCst);
+    tree.refuse.store(true, Ordering::SeqCst);
+    let (fs, _) = lazy(tree);
+    assert_eq!(
+        kind(fs.read_chunks(Path::new("/src/a.txt")).await),
+        ErrorKind::WouldBlock
+    );
 }

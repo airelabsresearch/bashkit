@@ -58,7 +58,35 @@ impl LazyProvider for Blob {
             .then(|| vec![LazyDirEntry::file("big.bin").with_size(16 * MIB as u64)]))
     }
     async fn read_file(&self, path: &Path, _max: u64) -> bashkit::Result<Option<LazyFileContent>> {
-        Ok((path == Path::new("/big.bin")).then(|| LazyFileContent::Bytes(vec![7u8; 16 * MIB])))
+        Ok((path == Path::new("/big.bin"))
+            .then(|| LazyFileContent::Bytes(block().repeat(16 * MIB / 64))))
+    }
+    async fn read_chunks(
+        &self,
+        path: &Path,
+    ) -> bashkit::Result<Option<Box<dyn bashkit::SequentialRead>>> {
+        Ok((path == Path::new("/big.bin"))
+            .then(|| Box::new(Gen { left: 16 * MIB }) as Box<dyn bashkit::SequentialRead>))
+    }
+}
+
+/// 64-byte lines, so `grep` sees many short lines.
+fn block() -> Vec<u8> {
+    let mut b = vec![b'x'; 63];
+    b.push(b'\n');
+    b
+}
+
+struct Gen {
+    left: usize,
+}
+
+#[async_trait]
+impl bashkit::SequentialRead for Gen {
+    async fn next_chunk(&mut self) -> bashkit::Result<Vec<u8>> {
+        let n = self.left.min(64 * 1024);
+        self.left -= n;
+        Ok(block().repeat(n / 64))
     }
 }
 
@@ -82,6 +110,8 @@ async fn lazy_under_empty_overlay_memory() {
         ("stat only            ", "stat -c %s /big.bin"),
         ("wc -c < file (read)  ", "wc -c < /big.bin"),
         ("cat | wc -c          ", "cat /big.bin | wc -c"),
+        ("cat (sink)           ", "cat /big.bin"),
+        ("grep -c (sink)       ", "grep -c x /big.bin"),
         ("append (copy-up)     ", "echo x >> /big.bin"),
         ("overwrite            ", "echo x > /big.bin"),
     ] {
@@ -94,7 +124,13 @@ async fn lazy_under_empty_overlay_memory() {
             .fs(overlay.clone())
             .limits(ExecutionLimits::default().max_live_intermediate_bytes(512 * MIB as u64))
             .build();
-        let (r, p) = peak_of(async { bash.exec(cmd).await.unwrap() }).await;
+        let (r, p) = peak_of(async {
+            bash.execute(cmd)
+                .stdout_fn(|_| async { Ok(()) })
+                .await
+                .unwrap()
+        })
+        .await;
         println!(
             "{label} exit={} extra peak = {:.2}x the file",
             r.exit_code,
