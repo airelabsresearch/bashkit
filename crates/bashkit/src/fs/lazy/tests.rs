@@ -554,3 +554,16 @@ fn cache_evicts_oldest_file_over_byte_budget() {
     assert!(cache.files.contains_key(Path::new("/b")));
     assert_eq!(cache.file_bytes, 6);
 }
+
+#[tokio::test]
+async fn without_content_cache_refetches_but_keeps_listings_and_sizes() {
+    let tree = Arc::new(Tree::new());
+    let fs = LazyFs::new(tree.clone()).without_content_cache();
+    assert_eq!(fs.stat(Path::new("/src/a.txt")).await.unwrap().size, 2);
+    assert_eq!(fs.read(Path::new("/src/a.txt")).await.unwrap(), b"a\n");
+    assert_eq!(fs.read(Path::new("/src/a.txt")).await.unwrap(), b"a\n");
+    let reads = format!("readFile /src/a.txt {LIMIT}");
+    assert_eq!(tree.count(&reads), 2);
+    assert_eq!(tree.count("readDir /src"), 1);
+    assert!(fs.cache().files.is_empty());
+}

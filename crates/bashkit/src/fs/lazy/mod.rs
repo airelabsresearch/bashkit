@@ -490,6 +490,9 @@ pub struct LazyFs<P> {
     provider: P,
     limits: FsLimits,
     cache: StdMutex<Cache>,
+    /// Keep fetched file content for later reads. Off, a read hands the
+    /// provider's buffer to the caller and nothing else holds it.
+    cache_content: bool,
     /// Per-request locks so concurrent first accesses share one call.
     inflight: Inflight,
 }
@@ -508,8 +511,20 @@ impl<P: LazyProvider> LazyFs<P> {
             provider,
             limits,
             cache: StdMutex::new(Cache::default()),
+            cache_content: true,
             inflight: Inflight::default(),
         }
+    }
+
+    /// Do not keep file content after a read.
+    ///
+    /// A read then holds one copy of the file: the provider's buffer is moved
+    /// to the caller. Every read of the same file calls the provider again.
+    /// Listings and sizes are still cached, so `stat` never fetches. Use it
+    /// when the host's memory is tighter than its provider is slow.
+    pub fn without_content_cache(mut self) -> Self {
+        self.cache_content = false;
+        self
     }
 
     /// The provider behind this filesystem.
@@ -707,8 +722,10 @@ impl<P: LazyProvider> LazyFs<P> {
             return Err(too_large());
         }
         let bytes = Arc::new(bytes);
-        self.cache()
-            .insert_file(path.to_path_buf(), bytes.clone(), &self.limits);
+        if self.cache_content {
+            self.cache()
+                .insert_file(path.to_path_buf(), bytes.clone(), &self.limits);
+        }
         Ok(bytes)
     }
 
@@ -747,7 +764,8 @@ impl<P: LazyProvider + 'static> FsBackend for LazyFs<P> {
     async fn read_bounded(&self, path: &Path, charge: ReadCharge<'_>) -> Result<Vec<u8>> {
         let content = self.load(&normalize_path(path)).await?;
         charge_read(charge, content.len())?;
-        Ok(content.as_ref().clone())
+        // Uncached content has one owner, so this moves the buffer.
+        Ok(Arc::try_unwrap(content).unwrap_or_else(|shared| shared.as_ref().clone()))
     }
 
     async fn write(&self, _path: &Path, _content: &[u8]) -> Result<()> {

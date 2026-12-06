@@ -85,7 +85,7 @@ async fn lazy_under_empty_overlay_memory() {
         ("append (copy-up)     ", "echo x >> /big.bin"),
         ("overwrite            ", "echo x > /big.bin"),
     ] {
-        let lazy = LazyFs::with_limits(Blob, limits());
+        let lazy = LazyFs::with_limits(Blob, limits()).without_content_cache();
         let overlay = Arc::new(OverlayFs::with_empty_upper(
             Arc::new(PosixFs::new(lazy)),
             limits(),
