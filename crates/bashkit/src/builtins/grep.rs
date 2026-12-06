@@ -1288,6 +1288,57 @@ async fn scan_file(
             }
         },
     };
+    if let Some(mut reader) = ctx.fs.read_chunks(path).await? {
+        let mut pending = budgeted_vec::<u8>(ctx)?;
+        let mut scan = FileScan::new(name, sh.opts);
+        let term = if sh.opts.null_data { 0 } else { b'\n' };
+        while !scan.done {
+            let _chunk_lease = ctx.lease_budget_bytes(64 * 1024)?;
+            let chunk = reader.next_chunk().await?;
+            if chunk.len() > 64 * 1024 {
+                return Err(std::io::Error::other("streaming reader exceeded chunk bound").into());
+            }
+            ctx.consume_budget_work(1)?;
+            ctx.consume_budget_input(chunk.len())?;
+            if chunk.is_empty() {
+                if !pending.is_empty() {
+                    scan.feed(sh, &pending, out);
+                }
+                break;
+            }
+            if !scan.binary && chunk.contains(&0) {
+                scan.set_binary(sh.opts);
+            }
+            for piece in chunk.split_inclusive(|&b| b == term) {
+                pending.try_extend_from_slice(piece)?;
+                if piece.last() == Some(&term) {
+                    scan.feed(sh, &pending[..pending.len() - 1], out);
+                    while pending.pop().is_some() {}
+                    if let Some(stream) = stream
+                        && !out.is_empty()
+                    {
+                        if !stream.write(out).await? {
+                            return Ok((scan.nlines, true));
+                        }
+                        out.clear();
+                    }
+                    if scan.done {
+                        break;
+                    }
+                }
+            }
+        }
+        let selected = scan.finish(sh, out, errors);
+        if let Some(stream) = stream
+            && !out.is_empty()
+        {
+            if !stream.write(out).await? {
+                return Ok((selected, true));
+            }
+            out.clear();
+        }
+        return Ok((selected, false));
+    }
     let size = usize::try_from(size).unwrap_or(usize::MAX);
     ctx.consume_budget_input(size)?;
     let _lease = ctx.lease_budget_bytes(size)?;

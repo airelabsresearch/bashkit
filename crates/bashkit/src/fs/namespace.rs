@@ -395,6 +395,15 @@ impl NamespaceFs {
 
 #[async_trait]
 impl FileSystem for NamespaceFs {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        let path = self.normalized(path)?;
+        if self.is_synthetic(&path) {
+            return Err(super::fs_errors::is_a_directory());
+        }
+        let resolved = self.resolve(&path).ok_or_else(Self::outside_read_error)?;
+        resolved.mount.fs.read_chunks(&resolved.source_path).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

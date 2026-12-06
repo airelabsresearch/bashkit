@@ -31,6 +31,10 @@ impl ReadOnlyFs {
 
 #[async_trait]
 impl FileSystem for ReadOnlyFs {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        self.inner.read_chunks(path).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

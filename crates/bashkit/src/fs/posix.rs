@@ -134,6 +134,19 @@ impl<B: FsBackend> PosixFs<B> {
 
 #[async_trait]
 impl<B: FsBackend + 'static> FileSystem for PosixFs<B> {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        let path = Self::normalize(path)?;
+        if let Ok(meta) = self.backend.stat(&path).await {
+            if meta.file_type.is_dir() {
+                return Err(fs_errors::is_a_directory());
+            }
+            if meta.file_type.is_symlink() {
+                return Err(IoError::new(std::io::ErrorKind::NotFound, "file not found").into());
+            }
+        }
+        self.backend.read_chunks(&path).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }

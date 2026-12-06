@@ -223,6 +223,11 @@ impl FileSystemExt for FollowFs {
 
 #[async_trait]
 impl FileSystem for FollowFs {
+    async fn read_chunks(&self, path: &Path) -> Result<Option<Box<dyn super::SequentialRead>>> {
+        let resolved = self.resolve(path, true).await?;
+        self.inner.read_chunks(&resolved).await
+    }
+
     async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.read_file_bounded(path, None).await
     }
