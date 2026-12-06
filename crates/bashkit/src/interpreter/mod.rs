@@ -7747,6 +7747,19 @@ impl Interpreter {
                 }
                 r.control_flow = ControlFlow::None;
                 r.stdout = crate::StreamData::new();
+                // A stage's own stderr goes to the caller's stderr pump as the
+                // stage finishes, not into the pipeline's retained stderr, which
+                // `max_stderr_bytes` cuts. Delivery is then the pump's to bound.
+                if !r.stderr.is_empty()
+                    && !child.exec_fd_table.contains_key(&2)
+                    && let Some(output) = child.execution_output()
+                {
+                    child
+                        .execution_budget
+                        .run(output.stderr.write_bounded(r.stderr.as_bytes()))
+                        .await??;
+                    r.stderr = crate::StreamData::new();
+                }
                 Ok(r)
             };
             let future_storage = self
