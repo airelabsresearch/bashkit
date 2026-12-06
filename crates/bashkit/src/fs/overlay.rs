@@ -302,6 +302,33 @@ impl OverlayFs {
         &self.upper
     }
 
+    /// The paths hidden from the lower layer, in sorted order.
+    ///
+    /// Together with [`upper`](Self::upper) this is everything the overlay changed: files
+    /// and directories written or copied up, and lower entries removed. A recursive delete
+    /// records each removed descendant, so the list is exact rather than a prefix.
+    ///
+    /// ```rust
+    /// use bashkit::{FileSystem, InMemoryFs, OverlayFs};
+    /// use std::path::{Path, PathBuf};
+    /// use std::sync::Arc;
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> bashkit::Result<()> {
+    /// let base = Arc::new(InMemoryFs::new());
+    /// base.write_file(Path::new("/tmp/old.txt"), b"x").await?;
+    /// let overlay = OverlayFs::new(base);
+    /// overlay.remove(Path::new("/tmp/old.txt"), false).await?;
+    /// assert_eq!(overlay.whiteouts(), vec![PathBuf::from("/tmp/old.txt")]);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn whiteouts(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self.whiteouts.read().unwrap().iter().cloned().collect();
+        paths.sort();
+        paths
+    }
+
     /// Compute combined usage (upper + visible lower).
     ///
     /// Deducts lower-layer entries that are hidden by upper overrides or whiteouts
@@ -1453,6 +1480,36 @@ mod tests {
         // Lower should still have original
         let lower_content = lower.read_file(Path::new("/tmp/test.txt")).await.unwrap();
         assert_eq!(lower_content, b"original");
+    }
+
+    #[tokio::test]
+    async fn test_whiteouts_lists_removed_lower_paths_sorted() {
+        let lower = Arc::new(InMemoryFs::new());
+        lower.mkdir(Path::new("/tmp/d"), false).await.unwrap();
+        lower.write_file(Path::new("/tmp/d/b"), b"b").await.unwrap();
+        lower.write_file(Path::new("/tmp/d/a"), b"a").await.unwrap();
+        lower
+            .write_file(Path::new("/tmp/keep"), b"k")
+            .await
+            .unwrap();
+        let overlay = OverlayFs::new(lower);
+        assert!(overlay.whiteouts().is_empty());
+
+        overlay.remove(Path::new("/tmp/d"), true).await.unwrap();
+        let hidden = overlay.whiteouts();
+        // Every removed lower path is listed, sorted; the kept file is not.
+        assert!(hidden.windows(2).all(|w| w[0] < w[1]));
+        for gone in ["/tmp/d", "/tmp/d/a", "/tmp/d/b"] {
+            assert!(
+                hidden.contains(&PathBuf::from(gone)),
+                "{gone} in {hidden:?}"
+            );
+        }
+        assert!(!hidden.contains(&PathBuf::from("/tmp/keep")));
+
+        // Writing a path again lifts its whiteout.
+        overlay.mkdir(Path::new("/tmp/d"), false).await.unwrap();
+        assert!(!overlay.whiteouts().contains(&PathBuf::from("/tmp/d")));
     }
 
     #[tokio::test]
