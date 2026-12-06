@@ -311,6 +311,12 @@ impl VfsSnapshot {
         &self.entries
     }
 
+    /// Take the entries out of this snapshot, so a caller that is done with the snapshot can move
+    /// file contents instead of cloning them.
+    pub fn into_entries(self) -> Vec<VfsEntry> {
+        self.entries
+    }
+
     /// Build a snapshot from entries, for callers that construct VFS state
     /// out of band (the content-addressed object graph does this on checkout).
     pub fn from_entries(entries: Vec<VfsEntry>) -> Self {
