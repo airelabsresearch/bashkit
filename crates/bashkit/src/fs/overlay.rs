@@ -793,7 +793,9 @@ impl FileSystem for OverlayFs {
             }
 
             // Copy existing content and append new content
+            // Reserve exactly: growing a full buffer by one byte would double it.
             let mut combined = existing;
+            combined.reserve_exact(content.len());
             combined.extend_from_slice(content);
             self.upper.write_file(&path, &combined).await?;
 
