@@ -192,18 +192,39 @@ pub struct OverlayFs {
 }
 
 impl OverlayFs {
+    /// Copy the directories above `path` that exist only in the lower layer into the upper layer,
+    /// top-down, each with its lower mode. Stops at the first ancestor that is hidden or that
+    /// the lower layer does not hold as a directory.
+    async fn copy_up_dirs(&self, path: &Path) -> Result<()> {
+        let mut chain: Vec<PathBuf> = path.ancestors().skip(1).map(Path::to_path_buf).collect();
+        chain.reverse();
+        for dir in chain {
+            if dir.as_os_str().is_empty() || self.upper.exists(&dir).await.unwrap_or(false) {
+                continue;
+            }
+            if self.is_whiteout(&dir) {
+                break;
+            }
+            match self.lower.stat(&dir).await {
+                Ok(meta) if meta.file_type == FileType::Directory => {
+                    self.upper.mkdir(&dir, false).await?;
+                    self.upper.chmod(&dir, meta.mode).await?;
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
     /// Make sure `path`'s parent exists in the upper layer, copying the
-    /// directory chain up from the lower layer like `write_file` does. The
+    /// directory chain up from the lower layer with its modes. The
     /// upper `InMemoryFs` refuses entries whose parent it does not hold.
     async fn ensure_upper_parent(&self, path: &Path) -> Result<()> {
+        self.copy_up_dirs(path).await?;
         if let Some(parent) = path.parent()
             && !self.upper.exists(parent).await.unwrap_or(false)
         {
-            if self.lower.exists(parent).await.unwrap_or(false) {
-                self.upper.mkdir(parent, true).await?;
-            } else {
-                return Err(IoError::new(ErrorKind::NotFound, "parent directory not found").into());
-            }
+            return Err(IoError::new(ErrorKind::NotFound, "parent directory not found").into());
         }
         Ok(())
     }
@@ -750,16 +771,7 @@ impl FileSystem for OverlayFs {
         self.remove_whiteout(&path);
 
         // Ensure parent directory exists in upper
-        if let Some(parent) = path.parent()
-            && !self.upper.exists(parent).await.unwrap_or(false)
-        {
-            // Copy parent directory structure from lower if it exists
-            if self.lower.exists(parent).await.unwrap_or(false) {
-                self.upper.mkdir(parent, true).await?;
-            } else {
-                return Err(IoError::new(ErrorKind::NotFound, "parent directory not found").into());
-            }
-        }
+        self.ensure_upper_parent(&path).await?;
 
         // Write to upper
         self.upper.write_file(&path, content).await?;
@@ -821,11 +833,7 @@ impl FileSystem for OverlayFs {
             self.check_write_limits(existing.len() + content.len())?;
 
             // Ensure parent exists in upper
-            if let Some(parent) = path.parent()
-                && !self.upper.exists(parent).await.unwrap_or(false)
-            {
-                self.upper.mkdir(parent, true).await?;
-            }
+            self.ensure_upper_parent(&path).await?;
 
             // Copy existing content and append new content
             // Reserve exactly: growing a full buffer by one byte would double it.
@@ -860,7 +868,8 @@ impl FileSystem for OverlayFs {
         // Remove any whiteout for this path
         self.remove_whiteout(&path);
 
-        // Create in upper
+        // Create in upper, below copies of the lower directories above it
+        self.copy_up_dirs(&path).await?;
         self.upper.mkdir(&path, recursive).await
     }
 
@@ -1245,11 +1254,7 @@ impl FileSystem for OverlayFs {
                 self.check_write_limits(content.len())?;
 
                 // Ensure parent dir exists in upper before write
-                if let Some(parent) = path.parent()
-                    && !self.upper.exists(parent).await.unwrap_or(false)
-                {
-                    self.upper.mkdir(parent, true).await?;
-                }
+                self.ensure_upper_parent(&path).await?;
 
                 self.upper.write_file(&path, &content).await?;
                 self.hide_lower_file(&path, stat.size);
@@ -1257,7 +1262,9 @@ impl FileSystem for OverlayFs {
                 // THREAT[TM-DOS-037]: Check directory limits before CoW mkdir
                 let dirs_to_create = self.count_missing_upper_dirs(&path, true).await?;
                 self.check_dir_limits(dirs_to_create)?;
+                self.copy_up_dirs(&path).await?;
                 self.upper.mkdir(&path, true).await?;
+                self.upper.chmod(&path, stat.mode).await?;
                 self.hide_lower_dir(&path);
             }
 
@@ -1290,28 +1297,22 @@ impl FileSystem for OverlayFs {
                     self.check_write_limits_u64(stat.size)?;
                     let content = self.lower.read_file(&path).await?;
                     self.check_write_limits(content.len())?;
-                    if let Some(parent) = path.parent()
-                        && !self.upper.exists(parent).await.unwrap_or(false)
-                    {
-                        self.upper.mkdir(parent, true).await?;
-                    }
+                    self.ensure_upper_parent(&path).await?;
                     self.upper.write_file(&path, &content).await?;
                     self.hide_lower_file(&path, stat.size);
                 }
                 FileType::Directory => {
                     let dirs_to_create = self.count_missing_upper_dirs(&path, true).await?;
                     self.check_dir_limits(dirs_to_create)?;
+                    self.copy_up_dirs(&path).await?;
                     self.upper.mkdir(&path, true).await?;
+                    self.upper.chmod(&path, stat.mode).await?;
                     self.hide_lower_dir(&path);
                 }
                 FileType::Symlink => {
                     let target = self.lower.read_link(&path).await?;
                     self.check_write_limits(0)?;
-                    if let Some(parent) = path.parent()
-                        && !self.upper.exists(parent).await.unwrap_or(false)
-                    {
-                        self.upper.mkdir(parent, true).await?;
-                    }
+                    self.ensure_upper_parent(&path).await?;
                     self.upper.symlink(&target, &path).await?;
                     // Symlinks contribute their target byte length toward usage
                     // (TM-DOS-013), so deduct the real size, not 0, to keep
@@ -1558,6 +1559,56 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(overlay.upper().usage().file_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_copied_up_directories_keep_their_lower_modes() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/a/b/c"), true).await.unwrap();
+        lower.chmod(Path::new("/a"), 0o700).await.unwrap();
+        lower.chmod(Path::new("/a/b"), 0o750).await.unwrap();
+        lower.write_file(Path::new("/a/b/c/f"), b"f").await.unwrap();
+        async fn mode(overlay: &OverlayFs, p: &str) -> Option<u32> {
+            overlay
+                .upper()
+                .stat(Path::new(p))
+                .await
+                .ok()
+                .map(|m| m.mode)
+        }
+        lower.chmod(Path::new("/a/b/c"), 0o711).await.unwrap();
+
+        // A write below lower-only directories copies them up with their modes.
+        let overlay = OverlayFs::with_empty_upper(lower.clone(), FsLimits::default());
+        overlay
+            .write_file(Path::new("/a/b/new"), b"n")
+            .await
+            .unwrap();
+        assert_eq!(mode(&overlay, "/a").await, Some(0o700));
+        assert_eq!(mode(&overlay, "/a/b").await, Some(0o750));
+        assert_eq!(
+            mode(&overlay, "/a/b/c").await,
+            None,
+            "an unrelated sibling is not copied up"
+        );
+
+        // So does `mkdir -p`, a symlink, a touch and a chmod of the directory itself.
+        let overlay = OverlayFs::with_empty_upper(lower.clone(), FsLimits::default());
+        overlay.mkdir(Path::new("/a/b/x/y"), true).await.unwrap();
+        assert_eq!(
+            (mode(&overlay, "/a").await, mode(&overlay, "/a/b").await),
+            (Some(0o700), Some(0o750))
+        );
+        let overlay = OverlayFs::with_empty_upper(lower.clone(), FsLimits::default());
+        overlay
+            .set_modified_time(Path::new("/a/b/c"), SystemTime::now())
+            .await
+            .unwrap();
+        assert_eq!(mode(&overlay, "/a/b/c").await, Some(0o711));
+        assert_eq!(mode(&overlay, "/a").await, Some(0o700));
+        let overlay = OverlayFs::with_empty_upper(lower, FsLimits::default());
+        overlay.chmod(Path::new("/a/b"), 0o755).await.unwrap();
+        assert_eq!(mode(&overlay, "/a/b").await, Some(0o755));
     }
 
     #[tokio::test]
