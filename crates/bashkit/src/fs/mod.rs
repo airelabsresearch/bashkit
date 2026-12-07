@@ -734,7 +734,8 @@ pub type ReadCharge<'a> = Option<std::convert::Infallible>;
     feature = "python",
     feature = "typescript"
 ))]
-pub(crate) fn charge_read(charge: ReadCharge<'_>, bytes: usize) -> crate::error::Result<()> {
+/// Charge `bytes` of response storage against a [`ReadCharge`] before allocating them.
+pub fn charge_read(charge: ReadCharge<'_>, bytes: usize) -> crate::error::Result<()> {
     charge.map_or(Ok(()), |charge| charge(bytes))
 }
 
@@ -742,15 +743,14 @@ pub(crate) fn charge_read(charge: ReadCharge<'_>, bytes: usize) -> crate::error:
     target_family = "wasm",
     not(any(feature = "python", feature = "typescript"))
 ))]
-pub(crate) fn charge_read(_charge: ReadCharge<'_>, _bytes: usize) -> crate::error::Result<()> {
+/// Charge `bytes` of response storage against a [`ReadCharge`] before allocating them.
+pub fn charge_read(_charge: ReadCharge<'_>, _bytes: usize) -> crate::error::Result<()> {
     Ok(())
 }
 
-// Allow for vector capacity growth, metadata and wrapper merge storage.
-pub(crate) fn charge_dir_entry(
-    charge: ReadCharge<'_>,
-    name_bytes: usize,
-) -> crate::error::Result<()> {
+/// Charge one directory entry of `name_bytes`, allowing for vector capacity growth, metadata and
+/// wrapper merge storage.
+pub fn charge_dir_entry(charge: ReadCharge<'_>, name_bytes: usize) -> crate::error::Result<()> {
     charge_read(
         charge,
         (4 * std::mem::size_of::<DirEntry>()).saturating_add(name_bytes.saturating_mul(4)),

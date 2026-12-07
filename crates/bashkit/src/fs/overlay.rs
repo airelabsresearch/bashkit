@@ -209,6 +209,8 @@ impl OverlayFs {
                 Ok(meta) if meta.file_type == FileType::Directory => {
                     self.upper.mkdir(&dir, false).await?;
                     self.upper.chmod(&dir, meta.mode).await?;
+                    // The upper copy replaces the lower directory, so the combined count has it once.
+                    self.hide_lower_dir(&dir);
                 }
                 _ => break,
             }
@@ -328,6 +330,19 @@ impl OverlayFs {
     pub fn with_empty_upper(lower: Arc<dyn FileSystem>, limits: FsLimits) -> Self {
         Self {
             upper: InMemoryFs::bare_with_limits(limits.clone()),
+            ..Self::with_limits(lower, limits)
+        }
+    }
+
+    /// Like [`with_limits`](Self::with_limits) (the upper layer starts with Bashkit's `/tmp`,
+    /// `/home/user` and `/dev`), with separate limits for the upper layer.
+    pub fn with_upper_limits(
+        lower: Arc<dyn FileSystem>,
+        limits: FsLimits,
+        upper_limits: FsLimits,
+    ) -> Self {
+        Self {
+            upper: InMemoryFs::with_limits(upper_limits),
             ..Self::with_limits(lower, limits)
         }
     }
@@ -807,14 +822,15 @@ impl FileSystem for OverlayFs {
         let already_whited = self.is_whiteout(&path);
         let lower_exists = self.lower.exists(&path).await.unwrap_or(false);
 
-        // Remove any whiteout for this path (upper override takes over hiding)
-        self.remove_whiteout(&path);
-
         // Ensure parent directory exists in upper
         self.ensure_upper_parent(&path).await?;
 
-        // Write to upper
+        // Write to upper. The whiteout goes only once the write has succeeded: a failed write
+        // must not bring a deleted lower file back.
         self.upper.write_file(&path, content).await?;
+
+        // The upper override takes over hiding.
+        self.remove_whiteout(&path);
 
         // If this write newly hides a lower file (not previously hidden by
         // upper override or whiteout), record the hidden lower contribution.
@@ -850,8 +866,9 @@ impl FileSystem for OverlayFs {
             }
             self.check_write_limits(content.len())?;
             self.ensure_upper_parent(&path).await?;
+            self.upper.write_file(&path, content).await?;
             self.remove_whiteout(&path);
-            return self.upper.write_file(&path, content).await;
+            return Ok(());
         }
 
         // If file exists in upper, append there
@@ -911,12 +928,12 @@ impl FileSystem for OverlayFs {
         let dirs_to_create = self.count_missing_upper_dirs(&path, recursive).await?;
         self.check_dir_limits(dirs_to_create)?;
 
-        // Remove any whiteout for this path
-        self.remove_whiteout(&path);
-
-        // Create in upper, below copies of the lower directories above it
+        // Create in upper, below copies of the lower directories above it. The whiteout goes
+        // only once that has succeeded.
         self.copy_up_dirs(&path).await?;
-        self.upper.mkdir(&path, recursive).await
+        self.upper.mkdir(&path, recursive).await?;
+        self.remove_whiteout(&path);
+        Ok(())
     }
 
     async fn remove(&self, path: &Path, recursive: bool) -> Result<()> {
@@ -1242,12 +1259,11 @@ impl FileSystem for OverlayFs {
         // Check write limits (symlinks count toward file count)
         self.check_write_limits(0)?;
 
-        // Remove any whiteout
-        self.remove_whiteout(&link);
-
-        // Create symlink in upper
+        // Create symlink in upper. The whiteout goes only once that has succeeded.
         self.ensure_upper_parent(&link).await?;
-        self.upper.symlink(target, &link).await
+        self.upper.symlink(target, &link).await?;
+        self.remove_whiteout(&link);
+        Ok(())
     }
 
     async fn read_link(&self, path: &Path) -> Result<PathBuf> {
@@ -1622,6 +1638,64 @@ mod tests {
         // A third file is over the count, and growing past the total is refused.
         assert!(overlay.write_file(Path::new("/f3"), b"").await.is_err());
         assert!(overlay.append_file(Path::new("/f2"), b"x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_a_failed_write_does_not_bring_a_removed_file_back() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.write_file(Path::new("/f"), b"old").await.unwrap();
+        let overlay = OverlayFs::with_empty_upper_limits(
+            lower,
+            FsLimits::new().max_total_bytes(10_000),
+            FsLimits::new().max_total_bytes(10),
+        );
+        overlay.remove(Path::new("/f"), false).await.unwrap();
+        // Over the upper layer's cap, so the write fails after the combined check passed.
+        assert!(overlay.write_file(Path::new("/f"), &[1; 50]).await.is_err());
+        assert!(
+            overlay
+                .append_file(Path::new("/f"), &[1; 50])
+                .await
+                .is_err()
+        );
+        assert!(!overlay.exists(Path::new("/f")).await.unwrap());
+        assert!(overlay.whiteouts().contains(&PathBuf::from("/f")));
+    }
+
+    #[tokio::test]
+    async fn test_copied_up_directories_are_counted_once() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/a/b"), true).await.unwrap();
+        lower.write_file(Path::new("/a/b/f"), b"f").await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(lower.clone(), FsLimits::default());
+        let before = overlay.usage().dir_count;
+        overlay.write_file(Path::new("/a/b/g"), b"g").await.unwrap();
+        assert_eq!(
+            overlay.usage().dir_count,
+            before,
+            "copy-up adds no directory"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_with_upper_limits_keeps_the_bootstrap_and_caps_the_upper_layer() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        let overlay = OverlayFs::with_upper_limits(
+            lower,
+            FsLimits::new().max_total_bytes(10_000),
+            FsLimits::new().max_total_bytes(100),
+        );
+        assert!(overlay.exists(Path::new("/dev/null")).await.unwrap());
+        overlay
+            .write_file(Path::new("/tmp/a"), &[1; 80])
+            .await
+            .unwrap();
+        assert!(
+            overlay
+                .write_file(Path::new("/tmp/b"), &[1; 80])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
