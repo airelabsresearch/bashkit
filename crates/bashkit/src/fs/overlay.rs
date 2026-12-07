@@ -332,6 +332,22 @@ impl OverlayFs {
         }
     }
 
+    /// Like [`with_empty_upper`](Self::with_empty_upper), with separate limits for the upper layer.
+    ///
+    /// `limits` bound the combined view. `upper_limits` bound what the upper layer itself holds,
+    /// which is the memory the writes take: a host can allow a large workspace yet cap what one
+    /// run may copy or write.
+    pub fn with_empty_upper_limits(
+        lower: Arc<dyn FileSystem>,
+        limits: FsLimits,
+        upper_limits: FsLimits,
+    ) -> Self {
+        Self {
+            upper: InMemoryFs::bare_with_limits(upper_limits),
+            ..Self::with_limits(lower, limits)
+        }
+    }
+
     /// Access the upper (writable) filesystem layer.
     ///
     /// This provides direct access to the [`InMemoryFs`] that stores all writes.
@@ -595,8 +611,28 @@ impl OverlayFs {
         self.check_write_limits_u64(content_size as u64)
     }
 
+    /// The size of the file `path` currently names in the combined view, if it is a file.
+    async fn visible_file_size(&self, path: &Path) -> Option<u64> {
+        if let Ok(meta) = self.upper.stat(path).await {
+            return (meta.file_type == FileType::File).then_some(meta.size);
+        }
+        if self.is_whiteout(path) {
+            return None;
+        }
+        match self.lower.stat(path).await {
+            Ok(meta) if meta.file_type == FileType::File => Some(meta.size),
+            _ => None,
+        }
+    }
+
     /// Check limits for stat-sized lower-layer files before reading content.
     fn check_write_limits_u64(&self, content_size: u64) -> Result<()> {
+        self.check_write_limits_replacing(content_size, None)
+    }
+
+    /// Like `check_write_limits_u64` for a write that replaces a file of `replaced` bytes in the
+    /// combined view: the old bytes leave as the new ones arrive, and the file count is unchanged.
+    fn check_write_limits_replacing(&self, content_size: u64, replaced: Option<u64>) -> Result<()> {
         // Check file size limit
         if content_size > self.limits.max_file_size {
             return Err(IoError::other(format!(
@@ -609,7 +645,10 @@ impl OverlayFs {
         // THREAT[TM-DOS-035]: Check total size against combined usage, not just upper.
         // Using upper-only would allow exceeding limits when lower has existing data.
         let usage = self.compute_usage();
-        let new_total = usage.total_bytes + content_size;
+        let new_total = usage
+            .total_bytes
+            .saturating_sub(replaced.unwrap_or(0))
+            .saturating_add(content_size);
         if new_total > self.limits.max_total_bytes {
             return Err(IoError::other(format!(
                 "filesystem full: {} bytes would exceed {} byte limit",
@@ -619,7 +658,7 @@ impl OverlayFs {
         }
 
         // Check file count limit
-        if usage.file_count >= self.limits.max_file_count {
+        if replaced.is_none() && usage.file_count >= self.limits.max_file_count {
             return Err(IoError::other(format!(
                 "too many files: {} files at {} file limit",
                 usage.file_count, self.limits.max_file_count
@@ -757,8 +796,9 @@ impl FileSystem for OverlayFs {
 
         let path = Self::normalize_path(path);
 
-        // Check limits before writing
-        self.check_write_limits(content.len())?;
+        // Check limits before writing. A file this replaces leaves the totals as the new one arrives.
+        let replaced = self.visible_file_size(&path).await;
+        self.check_write_limits_replacing(content.len() as u64, replaced)?;
 
         // Track whether lower file becomes newly hidden by this write.
         // If the path is not already in upper AND not already whited out,
@@ -826,11 +866,17 @@ impl FileSystem for OverlayFs {
             let lower_meta = self.lower.stat(&path).await?;
 
             // Check limits from metadata before reading lower content.
-            self.check_write_limits_u64(lower_meta.size.saturating_add(content.len() as u64))?;
+            self.check_write_limits_replacing(
+                lower_meta.size.saturating_add(content.len() as u64),
+                Some(lower_meta.size),
+            )?;
             let existing = self.lower.read_file(&path).await?;
 
             // Keep enforcing against actual bytes in case a custom lower reports stale metadata.
-            self.check_write_limits(existing.len() + content.len())?;
+            self.check_write_limits_replacing(
+                (existing.len() + content.len()) as u64,
+                Some(lower_meta.size),
+            )?;
 
             // Ensure parent exists in upper
             self.ensure_upper_parent(&path).await?;
@@ -1559,6 +1605,49 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(overlay.upper().usage().file_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_replacing_a_lower_file_at_the_file_count_limit_is_allowed() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.write_file(Path::new("/f1"), b"one").await.unwrap();
+        lower.write_file(Path::new("/f2"), b"two").await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(
+            lower,
+            FsLimits::new().max_file_count(2).max_total_bytes(6),
+        );
+        // Same file count, same total: a rewrite and an append that stay within both limits.
+        overlay.write_file(Path::new("/f1"), b"uno").await.unwrap();
+        overlay.append_file(Path::new("/f2"), b"").await.unwrap();
+        // A third file is over the count, and growing past the total is refused.
+        assert!(overlay.write_file(Path::new("/f3"), b"").await.is_err());
+        assert!(overlay.append_file(Path::new("/f2"), b"x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_upper_limits_bound_what_the_upper_layer_holds() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower
+            .write_file(Path::new("/big"), &[1; 600])
+            .await
+            .unwrap();
+        let overlay = OverlayFs::with_empty_upper_limits(
+            lower,
+            FsLimits::new().max_total_bytes(10_000),
+            FsLimits::new().max_total_bytes(500),
+        );
+        // The combined view has room, but the upper layer would hold 600 bytes.
+        assert!(overlay.append_file(Path::new("/big"), b"x").await.is_err());
+        overlay
+            .write_file(Path::new("/small"), &[2; 400])
+            .await
+            .unwrap();
+        assert!(
+            overlay
+                .write_file(Path::new("/more"), &[3; 200])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

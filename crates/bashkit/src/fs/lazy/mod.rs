@@ -529,6 +529,8 @@ pub struct LazyFs<P> {
     cache_content: bool,
     /// Per-request locks so concurrent first accesses share one call.
     inflight: Inflight,
+    /// What `usage()` reports. Zero unless the host declares the mounted tree's size.
+    declared_usage: FsUsage,
 }
 
 impl<P: LazyProvider> LazyFs<P> {
@@ -547,7 +549,19 @@ impl<P: LazyProvider> LazyFs<P> {
             cache: StdMutex::new(Cache::default()),
             cache_content: true,
             inflight: Inflight::default(),
+            declared_usage: FsUsage::default(),
         }
+    }
+
+    /// Declare the size of the mounted tree, which `usage()` then reports.
+    ///
+    /// Provider content is not sandbox-written data, so by default it counts toward no quota. A
+    /// host that layers a writable filesystem over this one (an [`OverlayFs`](crate::OverlayFs))
+    /// and wants its limits to cover the whole tree declares the tree's totals here. The overlay
+    /// then deducts the files a write hides, so a file rewritten in place is not counted twice.
+    pub fn with_usage(mut self, usage: FsUsage) -> Self {
+        self.declared_usage = usage;
+        self
     }
 
     /// Do not keep file content after a read.
@@ -904,7 +918,7 @@ impl<P: LazyProvider + 'static> FsBackend for LazyFs<P> {
     /// Cached provider content is not sandbox-written data, so it does not
     /// count toward quotas (like `RealFs`); the cache has its own bound.
     fn usage(&self) -> FsUsage {
-        FsUsage::default()
+        self.declared_usage.clone()
     }
 
     fn limits(&self) -> FsLimits {

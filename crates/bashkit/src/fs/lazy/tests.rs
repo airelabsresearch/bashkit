@@ -685,3 +685,50 @@ async fn a_refused_fetch_blocks_a_streaming_read() {
         ErrorKind::WouldBlock
     );
 }
+
+#[tokio::test]
+async fn declared_usage_lets_an_overlay_count_the_mounted_tree_once() {
+    use crate::fs::{FileSystemExt, FsUsage, OverlayFs};
+    let tree = Tree::new()
+        .dir(
+            "/",
+            vec![
+                LazyDirEntry::file("a").with_size(600),
+                LazyDirEntry::file("b").with_size(300),
+            ],
+        )
+        .file("/a", &[1; 600])
+        .file("/b", &[2; 300]);
+    // Undeclared, the tree counts toward nothing.
+    let plain = LazyFs::new(tree);
+    assert_eq!(plain.usage().total_bytes, 0);
+
+    let tree = Tree::new()
+        .dir(
+            "/",
+            vec![
+                LazyDirEntry::file("a").with_size(600),
+                LazyDirEntry::file("b").with_size(300),
+            ],
+        )
+        .file("/a", &[1; 600])
+        .file("/b", &[2; 300]);
+    let declared = FsUsage::new(900, 2, 0);
+    let lower = Arc::new(PosixFs::new(LazyFs::new(tree).with_usage(declared.clone())));
+    assert_eq!(
+        (lower.usage().total_bytes, lower.usage().file_count),
+        (900, 2)
+    );
+
+    let limits = FsLimits::new().max_total_bytes(1000);
+    let overlay = OverlayFs::with_empty_upper(lower, limits);
+    // Rewriting `a` with 700 bytes makes the workspace 1000 bytes: the 600 it hides are not
+    // counted again.
+    overlay
+        .write_file(Path::new("/a"), &[9; 700])
+        .await
+        .unwrap();
+    assert_eq!(overlay.usage().total_bytes, 1000);
+    // One more byte is over the limit.
+    assert!(overlay.write_file(Path::new("/c"), b"x").await.is_err());
+}
