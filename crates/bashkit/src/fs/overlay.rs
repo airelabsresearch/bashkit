@@ -789,9 +789,17 @@ impl FileSystem for OverlayFs {
 
         let path = Self::normalize_path(path);
 
-        // Check for whiteout
+        // A removed path is created again, as appending to a missing file does. A path hidden
+        // because an ancestor was removed has no parent to create it in.
         if self.is_whiteout(&path) {
-            return Err(IoError::new(ErrorKind::NotFound, "file not found").into());
+            let parent_hidden = path.parent().is_some_and(|p| self.is_whiteout(p));
+            if parent_hidden {
+                return Err(IoError::new(ErrorKind::NotFound, "file not found").into());
+            }
+            self.check_write_limits(content.len())?;
+            self.ensure_upper_parent(&path).await?;
+            self.remove_whiteout(&path);
+            return self.upper.write_file(&path, content).await;
         }
 
         // If file exists in upper, append there
@@ -831,18 +839,9 @@ impl FileSystem for OverlayFs {
             return Ok(());
         }
 
-        // Create new file in upper. Its parent may exist only in the lower layer, as in
-        // `write_file`, so create it in the upper layer first.
+        // Create new file in upper. Its parent may exist only in the lower layer.
         self.check_write_limits(content.len())?;
-        if let Some(parent) = path.parent()
-            && !self.upper.exists(parent).await.unwrap_or(false)
-        {
-            if self.lower.exists(parent).await.unwrap_or(false) {
-                self.upper.mkdir(parent, true).await?;
-            } else {
-                return Err(IoError::new(ErrorKind::NotFound, "parent directory not found").into());
-            }
-        }
+        self.ensure_upper_parent(&path).await?;
         self.upper.write_file(&path, content).await
     }
 
@@ -1559,6 +1558,28 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(overlay.upper().usage().file_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_append_after_remove_creates_the_file_again() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/d"), false).await.unwrap();
+        lower.write_file(Path::new("/d/a"), b"old").await.unwrap();
+        lower.write_file(Path::new("/d/b"), b"old").await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(lower.clone(), FsLimits::default());
+
+        overlay.remove(Path::new("/d/a"), false).await.unwrap();
+        overlay
+            .append_file(Path::new("/d/a"), b"new")
+            .await
+            .unwrap();
+        assert_eq!(overlay.read_file(Path::new("/d/a")).await.unwrap(), b"new");
+        assert!(!overlay.whiteouts().contains(&PathBuf::from("/d/a")));
+        assert_eq!(lower.read_file(Path::new("/d/a")).await.unwrap(), b"old");
+
+        // A path hidden because its directory was removed stays hidden.
+        overlay.remove(Path::new("/d"), true).await.unwrap();
+        assert!(overlay.append_file(Path::new("/d/b"), b"x").await.is_err());
     }
 
     #[tokio::test]
