@@ -725,7 +725,17 @@ impl OverlayFs {
         if self.upper.exists(path).await.unwrap_or(false) {
             return true;
         }
-        !self.is_whiteout(path) && self.lower.exists(path).await.unwrap_or(false)
+        self.visible_lower_dir(path).await
+    }
+
+    /// Whether the lower layer shows a directory at `path`. A file or symlink there does not count.
+    async fn visible_lower_dir(&self, path: &Path) -> bool {
+        !self.is_whiteout(path)
+            && self
+                .lower
+                .stat(path)
+                .await
+                .is_ok_and(|meta| meta.file_type.is_dir())
     }
 
     /// Normalize a path for consistent lookups
@@ -940,7 +950,13 @@ impl FileSystem for OverlayFs {
         // Create in upper, below copies of the lower directories above it. The whiteout goes
         // only once that has succeeded.
         self.copy_up_dirs(&path).await?;
+        // `mkdir -p` over a visible lower directory puts a copy in the upper layer, which the
+        // combined count must not see twice.
+        let over_lower_dir = self.visible_lower_dir(&path).await;
         self.upper.mkdir(&path, recursive).await?;
+        if over_lower_dir {
+            self.hide_lower_dir(&path);
+        }
         self.remove_whiteout(&path);
         Ok(())
     }
@@ -1663,6 +1679,28 @@ mod tests {
         assert_eq!(missing, 1);
         overlay.mkdir(Path::new("/a/b/c"), true).await.unwrap();
         assert_eq!(overlay.usage().dir_count, count + 1);
+    }
+
+    #[tokio::test]
+    async fn test_mkdir_p_over_a_lower_directory_does_not_raise_the_combined_count() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/a/b"), true).await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(lower, FsLimits::default());
+        let before = overlay.usage().dir_count;
+        overlay.mkdir(Path::new("/a/b"), true).await.unwrap();
+        assert_eq!(overlay.usage().dir_count, before);
+    }
+
+    #[tokio::test]
+    async fn test_a_lower_file_does_not_count_as_a_directory_already_there() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.write_file(Path::new("/f"), b"x").await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(lower, FsLimits::default());
+        let missing = overlay
+            .count_missing_upper_dirs(Path::new("/f"), true)
+            .await
+            .unwrap();
+        assert_eq!(missing, 1);
     }
 
     #[tokio::test]
