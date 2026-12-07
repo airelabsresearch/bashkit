@@ -952,7 +952,9 @@ impl FileSystem for OverlayFs {
         self.copy_up_dirs(&path).await?;
         // `mkdir -p` over a visible lower directory puts a copy in the upper layer, which the
         // combined count must not see twice.
-        let over_lower_dir = self.visible_lower_dir(&path).await;
+        // A directory the upper layer already had is not a new copy, so nothing is hidden for it.
+        let over_lower_dir =
+            !self.upper.exists(&path).await.unwrap_or(false) && self.visible_lower_dir(&path).await;
         self.upper.mkdir(&path, recursive).await?;
         if over_lower_dir {
             self.hide_lower_dir(&path);
@@ -1701,6 +1703,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing, 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_no_op_mkdir_p_does_not_loosen_the_directory_count() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/tmp"), true).await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(lower, FsLimits::default());
+        // The upper layer already holds /tmp, as a seeded directory does.
+        overlay
+            .upper()
+            .mkdir(Path::new("/tmp"), true)
+            .await
+            .unwrap();
+        let before = overlay.usage().dir_count;
+        overlay.mkdir(Path::new("/tmp"), true).await.unwrap();
+        overlay.mkdir(Path::new("/"), true).await.unwrap();
+        assert_eq!(overlay.usage().dir_count, before);
     }
 
     #[tokio::test]
