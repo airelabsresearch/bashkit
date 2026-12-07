@@ -704,7 +704,7 @@ impl OverlayFs {
     /// Count directories that would be created in upper for mkdir/chmod CoW.
     async fn count_missing_upper_dirs(&self, path: &Path, recursive: bool) -> Result<u64> {
         if !recursive {
-            return Ok((!self.upper.exists(path).await.unwrap_or(false)) as u64);
+            return Ok(u64::from(!self.dir_already_counted(path).await));
         }
 
         let mut current = PathBuf::from("/");
@@ -712,11 +712,20 @@ impl OverlayFs {
         for component in path.components().skip(1) {
             // vfs_join, not `push`: keep `/` separators on Windows (#2933).
             current = vfs_join(&current, component);
-            if !self.upper.exists(&current).await.unwrap_or(false) {
+            if !self.dir_already_counted(&current).await {
                 missing = missing.saturating_add(1);
             }
         }
         Ok(missing)
+    }
+
+    /// Whether `path` is already part of the combined view's count: it is in the upper layer, or it
+    /// is visible in the lower one (a copy-up of a visible lower directory adds nothing).
+    async fn dir_already_counted(&self, path: &Path) -> bool {
+        if self.upper.exists(path).await.unwrap_or(false) {
+            return true;
+        }
+        !self.is_whiteout(path) && self.lower.exists(path).await.unwrap_or(false)
     }
 
     /// Normalize a path for consistent lookups
@@ -1638,6 +1647,22 @@ mod tests {
         // A third file is over the count, and growing past the total is refused.
         assert!(overlay.write_file(Path::new("/f3"), b"").await.is_err());
         assert!(overlay.append_file(Path::new("/f2"), b"x").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_recursive_mkdir_over_visible_lower_dirs_counts_only_new_ones() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/a/b"), true).await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(lower, FsLimits::default());
+        let count = overlay.usage().dir_count;
+        // Two lower directories are visible, so only /a/b/c is new.
+        let missing = overlay
+            .count_missing_upper_dirs(Path::new("/a/b/c"), true)
+            .await
+            .unwrap();
+        assert_eq!(missing, 1);
+        overlay.mkdir(Path::new("/a/b/c"), true).await.unwrap();
+        assert_eq!(overlay.usage().dir_count, count + 1);
     }
 
     #[tokio::test]
