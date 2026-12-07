@@ -831,8 +831,18 @@ impl FileSystem for OverlayFs {
             return Ok(());
         }
 
-        // Create new file in upper
+        // Create new file in upper. Its parent may exist only in the lower layer, as in
+        // `write_file`, so create it in the upper layer first.
         self.check_write_limits(content.len())?;
+        if let Some(parent) = path.parent()
+            && !self.upper.exists(parent).await.unwrap_or(false)
+        {
+            if self.lower.exists(parent).await.unwrap_or(false) {
+                self.upper.mkdir(parent, true).await?;
+            } else {
+                return Err(IoError::new(ErrorKind::NotFound, "parent directory not found").into());
+            }
+        }
         self.upper.write_file(&path, content).await
     }
 
@@ -1549,6 +1559,36 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(overlay.upper().usage().file_count, 0);
+    }
+
+    #[tokio::test]
+    async fn test_append_creates_a_new_file_under_a_lower_only_directory() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        lower.mkdir(Path::new("/d/e"), true).await.unwrap();
+        lower.write_file(Path::new("/d/e/old"), b"o").await.unwrap();
+        let overlay = OverlayFs::with_empty_upper(lower.clone(), FsLimits::default());
+
+        overlay
+            .append_file(Path::new("/d/e/new"), b"n")
+            .await
+            .unwrap();
+        assert_eq!(
+            overlay.read_file(Path::new("/d/e/new")).await.unwrap(),
+            b"n"
+        );
+        assert_eq!(
+            overlay.read_file(Path::new("/d/e/old")).await.unwrap(),
+            b"o"
+        );
+        assert!(!lower.exists(Path::new("/d/e/new")).await.unwrap());
+
+        // A parent that exists in neither layer is still an error.
+        assert!(
+            overlay
+                .append_file(Path::new("/nowhere/new"), b"n")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
