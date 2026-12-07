@@ -859,7 +859,11 @@ impl FileSystem for OverlayFs {
             && let Ok(meta) = self.lower.stat(&path).await
         {
             match meta.file_type {
-                FileType::File => self.hide_lower_file(&path, meta.size),
+                FileType::File => {
+                    self.hide_lower_file(&path, meta.size);
+                    // Overwriting a file keeps its mode, as a shell redirect does.
+                    self.upper.chmod(&path, meta.mode).await?;
+                }
                 FileType::Directory => self.hide_lower_dir(&path),
                 _ => {}
             }
@@ -923,6 +927,8 @@ impl FileSystem for OverlayFs {
             combined.reserve_exact(content.len());
             combined.extend_from_slice(content);
             self.upper.write_file(&path, &combined).await?;
+            // The copy keeps the lower file's mode, as a chmod or a rename of it does.
+            self.upper.chmod(&path, lower_meta.mode).await?;
 
             // Lower file is now hidden by the upper copy
             self.hide_lower_file(&path, lower_meta.size);
@@ -1388,6 +1394,7 @@ impl FileSystem for OverlayFs {
                     self.check_write_limits(content.len())?;
                     self.ensure_upper_parent(&path).await?;
                     self.upper.write_file(&path, &content).await?;
+                    self.upper.chmod(&path, stat.mode).await?;
                     self.hide_lower_file(&path, stat.size);
                 }
                 FileType::Directory => {
@@ -1720,6 +1727,26 @@ mod tests {
         overlay.mkdir(Path::new("/tmp"), true).await.unwrap();
         overlay.mkdir(Path::new("/"), true).await.unwrap();
         assert_eq!(overlay.usage().dir_count, before);
+    }
+
+    #[tokio::test]
+    async fn test_append_and_touch_keep_the_lower_files_mode() {
+        let lower = Arc::new(InMemoryFs::bare_with_limits(FsLimits::default()));
+        for name in ["/a", "/t", "/w"] {
+            lower.write_file(Path::new(name), b"x").await.unwrap();
+            lower.chmod(Path::new(name), 0o755).await.unwrap();
+        }
+        let overlay = OverlayFs::with_empty_upper(lower, FsLimits::default());
+        overlay.append_file(Path::new("/a"), b"y").await.unwrap();
+        overlay
+            .set_modified_time(Path::new("/t"), SystemTime::UNIX_EPOCH)
+            .await
+            .unwrap();
+        overlay.write_file(Path::new("/w"), b"z").await.unwrap();
+        for name in ["/a", "/t", "/w"] {
+            let mode = overlay.stat(Path::new(name)).await.unwrap().mode;
+            assert_eq!(mode, 0o755, "{name}");
+        }
     }
 
     #[tokio::test]
